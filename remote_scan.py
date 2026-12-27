@@ -12,14 +12,14 @@ if os.path.exists(BRAIN):
         p = os.path.join(BRAIN, entry, ".system_generated", "logs", "transcript.jsonl")
         if os.path.exists(p):
             mtime = os.path.getmtime(p)
-            lines = []
+            step_count = 0
             preview = "🌱 (新建空白会话 · 未发消息)"
             try:
                 with open(p, "r", encoding="utf-8", errors="ignore") as f:
                     for l in f:
                         l = l.strip()
                         if l:
-                            lines.append(l)
+                            step_count += 1
                             if preview.startswith("🌱"):
                                 try:
                                     it = json.loads(l)
@@ -33,7 +33,6 @@ if os.path.exists(BRAIN):
             except Exception:
                 pass
 
-            step_count = len(lines)
             is_empty = (step_count == 0)
             convs.append({
                 "id": entry,

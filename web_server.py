@@ -204,6 +204,7 @@ class MultiSessionDaemon:
         self.sessions: Dict[str, Dict[str, Any]] = {}
         self.cached_convs: Dict[str, List[Dict[str, Any]]] = {}
         self.last_convs_time: Dict[str, float] = {}
+        self.cached_limits: Dict[str, int] = {}
         self.logs = deque(maxlen=300)
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=6)
         self.start_time = time.time()
@@ -711,12 +712,15 @@ class MultiSessionDaemon:
         self.save_config()
 
     def scan_conversations(self, node: str, limit: int = 50, force: bool = False) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
         with self.lock:
-            cached = list(self.cached_convs.get(node, []))
+            cached = self.cached_convs.get(node, [])[:limit]
             last_t = self.last_convs_time.get(node, 0.0)
+            cached_limit = self.cached_limits.get(node, 0)
 
         now = time.time()
-        if not force and (now - last_t < 15.0) and cached:
+        if not force and (now - last_t < 15.0) and cached and cached_limit >= limit:
             return cached
 
         # 1. 远程 SSH 扫描
@@ -732,6 +736,7 @@ class MultiSessionDaemon:
                             with self.lock:
                                 self.cached_convs[node] = data
                                 self.last_convs_time[node] = now
+                                self.cached_limits[node] = limit
                             return data
             except Exception as e:
                 self.add_log(f"远程节点 [{host}] 扫描会话失败: {e}", "WARN")
@@ -741,32 +746,36 @@ class MultiSessionDaemon:
         if not os.path.exists(BRAIN_DIR):
             return []
 
-        convs = []
+        candidates = []
         try:
             for entry in os.listdir(BRAIN_DIR):
                 p = os.path.join(BRAIN_DIR, entry, ".system_generated", "logs", "transcript.jsonl")
-                if os.path.exists(p):
-                    mtime = os.path.getmtime(p)
-                    step_count = self._count_steps(p)
-                    is_empty = (step_count == 0)
-                    preview = self._extract_preview(p, is_empty)
-                    convs.append({
-                        "id": entry,
-                        "mtime": mtime,
-                        "mtime_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)),
-                        "preview": preview,
-                        "step_count": step_count,
-                        "is_empty": is_empty,
-                        "is_remote": False
-                    })
-        except Exception:
-            pass
+                try:
+                    candidates.append((os.path.getmtime(p), entry, p))
+                except OSError:
+                    continue
+        except OSError:
+            return cached
 
-        convs.sort(key=lambda x: x["mtime"], reverse=True)
-        res_list = convs[:limit]
+        # Only open transcripts that can appear in this response.
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        res_list = []
+        for mtime, entry, path in candidates[:limit]:
+            step_count = self._count_steps(path)
+            res_list.append({
+                "id": entry,
+                "mtime": mtime,
+                "mtime_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)),
+                "preview": self._extract_preview(path, step_count == 0),
+                "step_count": step_count,
+                "is_empty": step_count == 0,
+                "is_remote": False
+            })
+
         with self.lock:
             self.cached_convs[node] = res_list
             self.last_convs_time[node] = now
+            self.cached_limits[node] = limit
         return res_list
 
     def _extract_preview(self, transcript_file: str, is_empty: bool = False) -> str:
@@ -948,13 +957,12 @@ class MultiSessionDaemon:
         if not os.path.exists(transcript_path):
             return -1, False, False, ""
         try:
-            with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
-                lines = [l.strip() for l in f if l.strip()]
+            lines = _transcript_tail(transcript_path, 5)
             if not lines:
                 return -1, False, False, ""
 
             last_step = None
-            for line_str in reversed(lines[-5:]):
+            for line_str in reversed(lines):
                 try:
                     last_step = json.loads(line_str)
                     break
@@ -979,7 +987,7 @@ class MultiSessionDaemon:
 
     def get_session_transcript(self, conv_id: str, node: str = "local", limit: int = 15) -> List[Dict[str, Any]]:
         conv_id = conv_id.strip()
-        if not conv_id:
+        if not conv_id or limit <= 0:
             return []
 
         if node.startswith("ssh:"):
@@ -1010,11 +1018,8 @@ class MultiSessionDaemon:
             return []
 
         try:
-            with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
-                lines = [l.strip() for l in f if l.strip()]
-
             steps = []
-            for line_str in lines[-limit:]:
+            for line_str in _transcript_tail(transcript_path, limit):
                 try:
                     step = json.loads(line_str)
                     content = str(step.get("content", "")).strip()
@@ -1256,6 +1261,34 @@ class MultiSessionDaemon:
                 "current_step": primary.get("current_step", 0),
                 "last_snippet": primary.get("last_snippet", "")
             }
+
+
+def _transcript_tail(path: str, limit: int) -> List[str]:
+    """Read the last nonblank JSONL lines without scanning the entire conversation."""
+    if limit <= 0:
+        return []
+    lines = []
+    fragments = []
+    with open(path, "rb") as stream:
+        offset = stream.seek(0, os.SEEK_END)
+        while offset:
+            size = min(offset, 65536)
+            offset -= size
+            stream.seek(offset)
+            chunks = stream.read(size).split(b"\n")
+            for chunk in reversed(chunks[1:]):
+                fragments.append(chunk)
+                line = b"".join(reversed(fragments)).decode("utf-8", errors="ignore").strip()
+                fragments.clear()
+                if line:
+                    lines.append(line)
+                    if len(lines) == limit:
+                        return lines[::-1]
+            fragments.append(chunks[0])
+        first = b"".join(reversed(fragments)).decode("utf-8", errors="ignore").strip()
+        if first:
+            lines.append(first)
+    return lines[::-1]
 
 
 # Singleton daemon instance

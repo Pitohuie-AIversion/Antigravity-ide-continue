@@ -1,0 +1,87 @@
+import contextlib
+import io
+import json
+import os
+import runpy
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+class TranscriptTests(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.brain = Path(home.name) / ".gemini" / "antigravity-ide" / "brain"
+        # Import without starting background automation or scanning real sessions.
+        with patch("threading.Thread.start"), patch("os.path.expanduser", return_value=home.name):
+            import web_server
+        self.server = web_server
+        self.daemon = web_server.daemon
+        self.daemon.cached_convs.clear()
+        brain_patch = patch.object(web_server, "BRAIN_DIR", str(self.brain))
+        brain_patch.start()
+        self.addCleanup(brain_patch.stop)
+
+    def transcript(self, name, data):
+        path = self.brain / name / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data.encode())
+        return path
+
+    def test_scan_only_reads_requested_transcripts_and_cache_honors_limit(self):
+        for i in range(6):
+            path = self.transcript(str(i), '{"type":"USER_INPUT","content":"hello"}\n')
+            os.utime(path, (1700000000 + i,) * 2)
+        with patch.object(self.daemon, "_count_steps", wraps=self.daemon._count_steps) as count:
+            self.assertEqual(self.daemon.scan_conversations("local", 1)[0]["id"], "5")
+            self.assertEqual(count.call_count, 1)
+            larger = self.daemon.scan_conversations("local", 4)
+            self.assertEqual([item["id"] for item in larger], ["5", "4", "3", "2"])
+            self.assertEqual(self.daemon.scan_conversations("local", 2), larger[:2])
+            self.assertEqual(count.call_count, 5)
+
+    def test_tail_reads_utf8_across_blocks_and_skips_blank_lines(self):
+        data = "first\n \r\n" + "中" * 60000 + "\r\nlast"
+        path = self.transcript("test", data)
+        for limit in (0, 1, 2, 3, 8):
+            expected = ["first", "中" * 60000, "last"][-limit:] if limit else []
+            self.assertEqual(self.server._transcript_tail(path, limit), expected)
+        with patch("builtins.open", return_value=io.BytesIO(data.encode())) as opened:
+            with patch.object(opened.return_value, "read", wraps=opened.return_value.read) as read:
+                self.assertEqual(self.server._transcript_tail(path, 1), ["last"])
+                read.assert_called_once_with(65536)
+
+    def test_status_recovers_previous_record_after_partial_append(self):
+        rows = [json.dumps({"step_index": i, "content": "hello"}) for i in range(10)]
+        self.transcript("test", "\n\n".join(rows) + "\n{")
+        self.assertEqual(self.daemon._get_step_info("local", "test")[0], 9)
+        self.assertEqual([r["step_index"] for r in self.daemon.get_session_transcript("test", limit=3)], [8, 9])
+        for args in (["test"], ["--transcript", "test", "3"]):
+            output = io.StringIO()
+            with patch("os.path.expanduser", return_value=str(self.brain)), patch.object(
+                sys, "argv", ["remote_status.py", *args]
+            ), contextlib.redirect_stdout(output):
+                try:
+                    runpy.run_path(str(Path(__file__).with_name("remote_status.py")))
+                except SystemExit as exc:
+                    self.assertEqual(exc.code, 0)
+            data = json.loads(output.getvalue())
+            if args[0] == "--transcript":
+                self.assertEqual([r["step_index"] for r in data["steps"]], [8, 9])
+            else:
+                self.assertEqual(data["total_steps"], 11)
+                self.assertEqual(data["step_index"], 9)
+
+    def test_remote_scan_counts_nonblank_records_and_keeps_preview(self):
+        self.transcript("test", '\n{"type":"USER_INPUT","content":"first"}\n\n{}\n')
+        output = io.StringIO()
+        with patch("os.path.expanduser", return_value=str(self.brain)), patch.object(
+            sys, "argv", ["remote_scan.py"]
+        ), contextlib.redirect_stdout(output):
+            runpy.run_path(str(Path(__file__).with_name("remote_scan.py")))
+        result = json.loads(output.getvalue())[0]
+        self.assertEqual(result["step_count"], 2)
+        self.assertEqual(result["preview"], "first")

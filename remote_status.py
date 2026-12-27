@@ -3,6 +3,7 @@ import os
 import sys
 import json
 import glob
+from collections import deque
 
 is_transcript_mode = False
 limit = 10
@@ -37,12 +38,18 @@ if not os.path.exists(transcript_path):
     print(json.dumps({"error": "Transcript not found", "step_index": -1, "is_turn_complete": False, "steps": []}))
     sys.exit(0)
 
-lines = []
+if is_transcript_mode and limit <= 0:
+    print(json.dumps({"steps": []}))
+    sys.exit(0)
+
+lines = deque(maxlen=limit if is_transcript_mode else 5)
+total_steps = 0
 try:
     with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             l = line.strip()
             if l:
+                total_steps += 1
                 lines.append(l)
 except Exception as e:
     print(json.dumps({"error": str(e), "step_index": -1, "is_turn_complete": False, "steps": []}))
@@ -55,12 +62,10 @@ if not lines:
         print(json.dumps({"step_index": 0, "total_steps": 0, "is_turn_complete": False, "snippet": "空会话"}))
     sys.exit(0)
 
-total_steps = len(lines)
-
 # Transcript Mode
 if is_transcript_mode:
     steps = []
-    for line in lines[-limit:]:
+    for line in lines:
         try:
             step = json.loads(line)
             content = str(step.get("content", "")).strip()
@@ -82,7 +87,7 @@ if is_transcript_mode:
 
 # Status Mode
 last_step = None
-for l in reversed(lines[-5:]):
+for l in reversed(lines):
     try:
         last_step = json.loads(l)
         break
