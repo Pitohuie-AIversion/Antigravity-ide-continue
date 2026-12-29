@@ -719,7 +719,7 @@ class MultiSessionDaemon:
             last_t = self.last_convs_time.get(node, 0.0)
             cached_limit = self.cached_limits.get(node, 0)
 
-        now = time.time()
+        now = time.monotonic()
         if not force and (now - last_t < 15.0) and cached and cached_limit >= limit:
             return cached
 
@@ -773,9 +773,11 @@ class MultiSessionDaemon:
             })
 
         with self.lock:
-            self.cached_convs[node] = res_list
-            self.last_convs_time[node] = now
-            self.cached_limits[node] = limit
+            # A newer refresh may have finished while this scan read the files.
+            if self.last_convs_time.get(node, 0.0) <= now:
+                self.cached_convs[node] = res_list
+                self.last_convs_time[node] = now
+                self.cached_limits[node] = limit
         return res_list
 
     def _extract_preview(self, transcript_file: str, is_empty: bool = False) -> str:
@@ -1275,7 +1277,8 @@ def _transcript_tail(path: str, limit: int) -> List[str]:
             size = min(offset, 65536)
             offset -= size
             stream.seek(offset)
-            chunks = stream.read(size).split(b"\n")
+            # Match text-mode universal newlines. CRLF adds an ignored blank line.
+            chunks = stream.read(size).replace(b"\r", b"\n").split(b"\n")
             for chunk in reversed(chunks[1:]):
                 fragments.append(chunk)
                 line = b"".join(reversed(fragments)).decode("utf-8", errors="ignore").strip()

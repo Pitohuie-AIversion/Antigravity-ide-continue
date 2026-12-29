@@ -21,6 +21,8 @@ class TranscriptTests(unittest.TestCase):
         self.server = web_server
         self.daemon = web_server.daemon
         self.daemon.cached_convs.clear()
+        self.daemon.last_convs_time.clear()
+        self.daemon.cached_limits.clear()
         brain_patch = patch.object(web_server, "BRAIN_DIR", str(self.brain))
         brain_patch.start()
         self.addCleanup(brain_patch.stop)
@@ -42,6 +44,35 @@ class TranscriptTests(unittest.TestCase):
             self.assertEqual([item["id"] for item in larger], ["5", "4", "3", "2"])
             self.assertEqual(self.daemon.scan_conversations("local", 2), larger[:2])
             self.assertEqual(count.call_count, 5)
+
+    def test_slow_local_scan_cannot_overwrite_a_newer_refresh(self):
+        path = self.transcript("test", '{"step_index":1}\n')
+        count_steps = self.daemon._count_steps
+
+        def slow_count(filename):
+            # Finish a second request while the first still holds the old count.
+            old_count = count_steps(filename)
+            with path.open("ab") as stream:
+                stream.write(b'{"step_index":2}\n')
+            with patch.object(self.daemon, "_count_steps", count_steps):
+                refreshed = self.daemon.scan_conversations("local", 1, force=True)
+            self.assertEqual(refreshed[0]["step_count"], 2)
+            return old_count
+
+        with patch.object(self.server.time, "monotonic", side_effect=[100, 101, 102]):
+            with patch.object(self.daemon, "_count_steps", side_effect=slow_count):
+                self.daemon.scan_conversations("local", 1)
+            cached = self.daemon.scan_conversations("local", 1)
+        self.assertEqual(cached[0]["step_count"], 2)
+
+    def test_tail_uses_same_newlines_as_scan_and_status(self):
+        rows = ['{"step_index":1}', '{"step_index":2}', '{"step_index":3}']
+        path = self.transcript("mixed", rows[0] + "\r\n" + rows[1] + "\r" + rows[2])
+        self.assertEqual(self.daemon.scan_conversations("local", 1)[0]["step_count"], 3)
+        self.assertEqual(self.server._transcript_tail(path, 2), rows[-2:])
+        self.assertEqual(self.daemon._get_step_info("local", "mixed")[0], 3)
+        steps = self.daemon.get_session_transcript("mixed", limit=2)
+        self.assertEqual([step["step_index"] for step in steps], [2, 3])
 
     def test_tail_reads_utf8_across_blocks_and_skips_blank_lines(self):
         data = "first\n \r\n" + "中" * 60000 + "\r\nlast"
