@@ -65,6 +65,25 @@ class TranscriptTests(unittest.TestCase):
             cached = self.daemon.scan_conversations("local", 1)
         self.assertEqual(cached[0]["step_count"], 2)
 
+    def test_remote_cache_keeps_newer_refresh(self):
+        from subprocess import CompletedProcess
+
+        node = "ssh:mock"
+        fresh = CompletedProcess([], 0, '[{"id":"new"}]')
+        stale = CompletedProcess([], 0, '[{"id":"old"}]')
+
+        def slow_scan(*args, **kwargs):
+            with patch.object(self.server, "run_ssh", return_value=fresh):
+                self.daemon.scan_conversations(node, 1, force=True)
+            return stale
+
+        with patch.object(self.server.time, "monotonic", side_effect=[100, 101, 102]):
+            with patch.object(self.server, "run_ssh", side_effect=slow_scan) as remote:
+                self.daemon.scan_conversations(node, 1)
+                cached = self.daemon.scan_conversations(node, 1)
+        remote.assert_called_once()
+        self.assertEqual(cached, [{"id": "new"}])
+
     def test_tail_uses_same_newlines_as_scan_and_status(self):
         rows = ['{"step_index":1}', '{"step_index":2}', '{"step_index":3}']
         path = self.transcript("mixed", rows[0] + "\r\n" + rows[1] + "\r" + rows[2])

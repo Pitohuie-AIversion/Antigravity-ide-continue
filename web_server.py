@@ -711,6 +711,14 @@ class MultiSessionDaemon:
         self.add_log(f"控制台浏览视图切换至 -> {node_type}", "INFO")
         self.save_config()
 
+    def _cache_scan(self, node: str, data: List[Dict[str, Any]], started: float, limit: int) -> None:
+        with self.lock:
+            # File reads and SSH calls may complete in a different order.
+            if self.last_convs_time.get(node, 0.0) <= started:
+                self.cached_convs[node] = data
+                self.last_convs_time[node] = started
+                self.cached_limits[node] = limit
+
     def scan_conversations(self, node: str, limit: int = 50, force: bool = False) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
@@ -733,10 +741,7 @@ class MultiSessionDaemon:
                         line = line.strip()
                         if line.startswith("[") and line.endswith("]"):
                             data = json.loads(line)
-                            with self.lock:
-                                self.cached_convs[node] = data
-                                self.last_convs_time[node] = now
-                                self.cached_limits[node] = limit
+                            self._cache_scan(node, data, now, limit)
                             return data
             except Exception as e:
                 self.add_log(f"远程节点 [{host}] 扫描会话失败: {e}", "WARN")
@@ -772,12 +777,7 @@ class MultiSessionDaemon:
                 "is_remote": False
             })
 
-        with self.lock:
-            # A newer refresh may have finished while this scan read the files.
-            if self.last_convs_time.get(node, 0.0) <= now:
-                self.cached_convs[node] = res_list
-                self.last_convs_time[node] = now
-                self.cached_limits[node] = limit
+        self._cache_scan(node, res_list, now, limit)
         return res_list
 
     def _extract_preview(self, transcript_file: str, is_empty: bool = False) -> str:
